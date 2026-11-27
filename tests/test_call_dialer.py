@@ -77,6 +77,44 @@ def test_music_mode_sends_continuous_audio_application():
     assert dialer.snapshot()['calls'][0]['state']=='Disconnected'
 
 
+def test_missing_hangup_event_redials_only_after_status_confirms_channel_gone():
+    dialer=CallDialer(SETTINGS,status_interval_seconds=0)
+    target=Target(('8000123951',),'1234567890','91.99.251.58',5060)
+    dialer.calls={'8000123951':NumberState()}
+
+    class StatusAMI(FakeAMI):
+        def __init__(self,*args):
+            super().__init__(*args)
+            self.status_checks=0
+
+        def send(self,fields):
+            self.sent.append(fields)
+            if fields['Action']=='Originate':
+                unique=fields['ChannelId']
+                self.messages=[
+                    {'Event':'Newchannel','Uniqueid':unique,'Channel':'PJSIP/dialer-test-0001'},
+                    {'Event':'Newstate','Uniqueid':unique,'ChannelStateDesc':'Up'},
+                ]
+            elif fields['Action']=='Status':
+                self.status_checks+=1
+                if self.status_checks==1:
+                    self.messages.extend([
+                        {'Event':'Status','Uniqueid':self.sent[0]['ChannelId'],
+                         'Channel':'PJSIP/dialer-test-0001'},
+                        {'Event':'StatusComplete'},
+                    ])
+                else:
+                    self.messages.append({'Event':'StatusComplete'})
+
+    with patch('app.services.call_dialer.AMIClient',StatusAMI):
+        dialer._one_call('8000123951',target)
+    assert FakeAMI.instance.status_checks==2
+    assert dialer.calls['8000123951'].state=='Disconnected'
+    assert 'Hangup event was missed' in dialer.calls['8000123951'].detail
+    assert dialer.calls['8000123951'].active_uniqueid is None
+    assert FakeAMI.instance.closed
+
+
 def test_start_refuses_existing_target_even_after_worker_stopped():
     dialer=CallDialer(SETTINGS)
     dialer.target=Target(('8000123951',),'1234567890','91.99.251.58',5060)

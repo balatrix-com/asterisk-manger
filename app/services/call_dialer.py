@@ -128,9 +128,11 @@ class AMIClient:
 
 
 class CallDialer:
-    def __init__(self, settings, retry_seconds: float = 5):
+    def __init__(self, settings, retry_seconds: float = 5,
+                 status_interval_seconds: float = 5):
         self.settings = settings
         self.retry_seconds = retry_seconds
+        self.status_interval_seconds = status_interval_seconds
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.workers: dict[str, threading.Thread] = {}
@@ -247,6 +249,10 @@ class CallDialer:
             hangup_sent = False
             deadline = time.monotonic() + 35
             answered = False
+            next_status_at = None
+            status_action_id = None
+            status_deadline = None
+            status_seen = False
             while True:
                 message = client.read()
                 if message:
@@ -260,6 +266,7 @@ class CallDialer:
                     elif event == "Newstate" and message.get("Uniqueid") == unique_id:
                         if message.get("ChannelStateDesc") == "Up":
                             answered = True
+                            next_status_at = time.monotonic() + self.status_interval_seconds
                             detail = ("Call answered; sending hold music" if target.media_mode == "music"
                                       else "Call answered; echoing received audio")
                             self._set(number, "Connected", detail)
@@ -275,10 +282,33 @@ class CallDialer:
                         self._set(number, "Disconnected", "Call ended")
                         with self.lock:self.calls[number].active_uniqueid = None
                         return
+                    if status_action_id is not None:
+                        if message.get("Response") == "Error" and message.get("ActionID") == status_action_id:
+                            raise ConnectionError(message.get("Message", "AMI channel status failed"))
+                        if event == "Status" and message.get("Uniqueid") == unique_id:
+                            status_seen = True
+                            channel_name = message.get("Channel", channel_name)
+                        elif event == "StatusComplete":
+                            if not status_seen:
+                                self._set(number, "Disconnected", "Channel ended; Hangup event was missed")
+                                with self.lock:self.calls[number].active_uniqueid = None
+                                return
+                            status_action_id = None
+                            status_deadline = None
+                            next_status_at = time.monotonic() + self.status_interval_seconds
                 if self.stop_event.is_set() and channel_name and not hangup_sent:
                     client.send({"Action": "Hangup", "Channel": channel_name})
                     hangup_sent = True
                     deadline = time.monotonic() + 10
+                now = time.monotonic()
+                if (answered and not self.stop_event.is_set() and status_action_id is None
+                        and next_status_at is not None and now >= next_status_at):
+                    status_action_id = uuid.uuid4().hex
+                    status_seen = False
+                    status_deadline = now + 5
+                    client.send({"Action": "Status", "ActionID": status_action_id})
+                if status_deadline is not None and now > status_deadline:
+                    raise TimeoutError("AMI channel status timed out")
                 if (not answered or hangup_sent) and time.monotonic() > deadline:
                     raise TimeoutError("No call completion or hangup confirmation")
         finally:
