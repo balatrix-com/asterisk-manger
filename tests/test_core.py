@@ -40,6 +40,10 @@ def test_repeated_and_hidden_password():
  p=parse_pjsip(P);assert len([b for b in p.blocks if b.name=='101'])==2;assert 'password' not in p.extensions()[0]
 def test_extension_destination_and_comment():
  p=parse_pjsip(P);p.put_extension(ExtensionIn(extension='102',username='102',password='strong',context='internal'));p.put_destination(DestinationIn(name='sbc',host='sbc.example.com',context='internal'));assert ';comment' in p.render();assert len(p.extensions())==2
+def test_explicit_uri_endpoint_is_not_a_destination_or_validation_error():
+ pjsip=P+'''\n[dialer-test]\ntype=endpoint\ncontext=default\ndisallow=all\nallow=alaw\n[registered-peer]\ntype=endpoint\naors=registered-peer\ncontext=default\n[registered-peer]\ntype=aor\nmax_contacts=1\n'''
+ assert [x['name'] for x in parse_pjsip(pjsip).destinations()]==['trunk']
+ assert validate_configs(pjsip,D)=={'valid':True,'errors':[],'warnings':[]}
 def test_duplicate():
  p=parse_pjsip(P)
  try:p.put_extension(ExtensionIn(extension='101',username='x',password='strong',context='internal'))

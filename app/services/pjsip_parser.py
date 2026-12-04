@@ -41,7 +41,11 @@ class PJSIPDocument:
         out=[]
         for ep in self.blocks:
             if ep.type!='endpoint' or not ep.name or ep.name.isdigit():continue
-            aor=self.typed(ep.values.get('aors',ep.name),'aor');ident=self.typed(ep.name,'identify');contact=(aor.values.get('contact','') if aor else '').removeprefix('sip:');host,_,port=contact.rpartition(':')
+            # Only static-contact AoRs are destinations managed by this editor.
+            # An explicit-URI dialer endpoint or registration AoR has no static host.
+            aor=self.typed(ep.values.get('aors',''),'aor') if ep.values.get('aors') else None
+            if not aor or not aor.values.get('contact'):continue
+            ident=self.typed(ep.name,'identify');contact=aor.values['contact'].removeprefix('sip:');host,_,port=contact.rpartition(':')
             out.append({'name':ep.name,'host':host or contact,'port':int(port) if port.isdigit() else 5060,'context':ep.values.get('context',''),'transport':ep.values.get('transport',''),'codecs':[x.strip() for x in ep.values.get('allow','').split(',') if x.strip()],'identify_match':ident.values.get('match','') if ident else '',**{k:ep.values.get(k,'no').rstrip('.')=='yes' for k in ('direct_media','rtp_symmetric','force_rport','rewrite_contact')}})
         return out
     def put_extension(self,d:ExtensionIn,old=None):
