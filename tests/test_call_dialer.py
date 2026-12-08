@@ -80,15 +80,15 @@ def test_music_mode_sends_continuous_audio_application():
     assert dialer.snapshot()['calls'][0]['state']=='Disconnected'
 
 
-def test_missing_hangup_event_redials_only_after_status_confirms_channel_gone():
+def test_missing_hangup_event_redials_only_after_getvar_confirms_channel_gone():
     dialer=CallDialer(SETTINGS,status_interval_seconds=0)
     target=Target(('8000123951',),'1234567890','91.99.251.58',5060)
     dialer.calls={'8000123951':NumberState()}
 
-    class StatusAMI(FakeAMI):
+    class GetvarAMI(FakeAMI):
         def __init__(self,*args):
             super().__init__(*args)
-            self.status_checks=0
+            self.channel_checks=0
 
         def send(self,fields):
             self.sent.append(fields)
@@ -98,24 +98,35 @@ def test_missing_hangup_event_redials_only_after_status_confirms_channel_gone():
                     {'Event':'Newchannel','Uniqueid':unique,'Channel':'PJSIP/dialer-test-0001'},
                     {'Event':'Newstate','Uniqueid':unique,'ChannelStateDesc':'Up'},
                 ]
-            elif fields['Action']=='Status':
-                self.status_checks+=1
-                if self.status_checks==1:
-                    self.messages.extend([
-                        {'Event':'Status','Uniqueid':self.sent[0]['ChannelId'],
-                         'Channel':'PJSIP/dialer-test-0001'},
-                        {'Event':'StatusComplete'},
-                    ])
+            elif fields['Action']=='Getvar':
+                self.channel_checks+=1
+                if self.channel_checks==1:
+                    self.messages.append({'Response':'Success','ActionID':fields['ActionID'],
+                                          'Value':self.sent[0]['ChannelId']})
                 else:
-                    self.messages.append({'Event':'StatusComplete'})
+                    self.messages.append({'Response':'Error','ActionID':fields['ActionID'],
+                                          'Message':'No such channel'})
 
-    with patch('app.services.call_dialer.AMIClient',StatusAMI):
+    with patch('app.services.call_dialer.AMIClient',GetvarAMI):
         dialer._one_call('8000123951',target)
-    assert FakeAMI.instance.status_checks==2
+    assert FakeAMI.instance.channel_checks==2
     assert dialer.calls['8000123951'].state=='Disconnected'
     assert 'Hangup event was missed' in dialer.calls['8000123951'].detail
     assert dialer.calls['8000123951'].active_uniqueid is None
     assert FakeAMI.instance.closed
+
+
+def test_channel_check_does_not_redial_on_wrong_uniqueid():
+    dialer=CallDialer(SETTINGS)
+    class WrongChannelAMI(FakeAMI):
+        def send(self,fields):
+            self.sent.append(fields)
+            self.messages=[{'Response':'Success','ActionID':fields['ActionID'],
+                            'Value':'someone-elses-channel'}]
+    client=WrongChannelAMI()
+    with pytest.raises(ConnectionError,match='identity did not match'):
+        dialer._channel_exists(client,'PJSIP/dialer-test-0001','dialer-test-id')
+    assert [x['Action'] for x in client.sent]==['Getvar']
 
 
 def test_start_refuses_existing_target_even_after_worker_stopped():
@@ -164,6 +175,27 @@ def test_recovery_finds_exact_channel_before_hangup():
 
     with patch('app.services.call_dialer.AMIClient',RecoveryAMI):dialer._recover_hangup('8000123951','dialer-test-id')
     assert FakeAMI.instance.sent[1]=={'Action':'Hangup','Channel':'PJSIP/dialer-test-0002'}
+    assert dialer.calls['8000123951'].active_uniqueid is None
+
+
+def test_recovery_uses_known_channel_without_status_list():
+    dialer=CallDialer(SETTINGS)
+    dialer.calls={'8000123951':NumberState(active_uniqueid='dialer-test-id',
+                                          active_channel_name='PJSIP/dialer-test-0002')}
+
+    class RecoveryAMI(FakeAMI):
+        def send(self,fields):
+            self.sent.append(fields)
+            if fields['Action']=='Getvar':
+                self.messages=[{'Response':'Success','ActionID':fields['ActionID'],
+                                'Value':'dialer-test-id'}]
+            elif fields['Action']=='Hangup':
+                self.messages=[{'Event':'Hangup','Uniqueid':'dialer-test-id'}]
+
+    with patch('app.services.call_dialer.AMIClient',RecoveryAMI):
+        dialer._recover_hangup('8000123951','dialer-test-id')
+    assert [x['Action'] for x in FakeAMI.instance.sent]==['Getvar','Hangup']
+    assert FakeAMI.instance.sent[1]['Channel']=='PJSIP/dialer-test-0002'
     assert dialer.calls['8000123951'].active_uniqueid is None
 
 

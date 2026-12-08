@@ -63,6 +63,7 @@ class NumberState:
     detail: str = "Waiting to dial"
     attempt: int = 0
     active_uniqueid: str | None = None
+    active_channel_name: str | None = None
 
 
 class AMIClient:
@@ -130,7 +131,7 @@ class AMIClient:
 
 class CallDialer:
     def __init__(self, settings, retry_seconds: float = 5,
-                 status_interval_seconds: float = 5):
+                 status_interval_seconds: float = 10):
         self.settings = settings
         self.retry_seconds = retry_seconds
         self.status_interval_seconds = status_interval_seconds
@@ -238,6 +239,7 @@ class CallDialer:
             channel = f"PJSIP/{self.settings.dialer_endpoint}/sip:{number}@{target.server_ip}:{target.server_port}"
             with self.lock:
                 self.calls[number].active_uniqueid = unique_id
+                self.calls[number].active_channel_name = None
             originate = {"Action": "Originate", "ActionID": action_id,
                          "Channel": channel, "ChannelId": unique_id,
                          "Application": "MusicOnHold" if target.media_mode == "music" else "Echo",
@@ -251,20 +253,22 @@ class CallDialer:
             deadline = time.monotonic() + 35
             answered = False
             next_status_at = None
-            status_action_id = None
-            status_deadline = None
-            status_seen = False
             while True:
                 message = client.read()
                 if message:
                     event = message.get("Event")
                     if message.get("Response") == "Error" and message.get("ActionID") == action_id:
                         self._set(number, "Disconnected", message.get("Message", "Originate rejected"))
-                        with self.lock:self.calls[number].active_uniqueid = None
+                        with self.lock:
+                            self.calls[number].active_uniqueid = None
+                            self.calls[number].active_channel_name = None
                         return
                     if event == "Newchannel" and message.get("Uniqueid") == unique_id:
                         channel_name = message.get("Channel")
+                        with self.lock:self.calls[number].active_channel_name = channel_name
                     elif event == "Newstate" and message.get("Uniqueid") == unique_id:
+                        channel_name = message.get("Channel", channel_name)
+                        with self.lock:self.calls[number].active_channel_name = channel_name
                         if message.get("ChannelStateDesc") == "Up":
                             answered = True
                             next_status_at = time.monotonic() + self.status_interval_seconds
@@ -277,64 +281,88 @@ class CallDialer:
                         if message.get("Response") == "Failure":
                             self._set(number, "Disconnected", "Call was rejected or unanswered")
                             if not channel_name:
-                                with self.lock:self.calls[number].active_uniqueid = None
+                                with self.lock:
+                                    self.calls[number].active_uniqueid = None
+                                    self.calls[number].active_channel_name = None
                                 return
                     elif event == "Hangup" and message.get("Uniqueid") == unique_id:
                         self._set(number, "Disconnected", "Call ended")
-                        with self.lock:self.calls[number].active_uniqueid = None
+                        with self.lock:
+                            self.calls[number].active_uniqueid = None
+                            self.calls[number].active_channel_name = None
                         return
-                    if status_action_id is not None:
-                        if message.get("Response") == "Error" and message.get("ActionID") == status_action_id:
-                            raise ConnectionError(message.get("Message", "AMI channel status failed"))
-                        if event == "Status" and message.get("Uniqueid") == unique_id:
-                            status_seen = True
-                            channel_name = message.get("Channel", channel_name)
-                        elif event == "StatusComplete":
-                            if not status_seen:
-                                self._set(number, "Disconnected", "Channel ended; Hangup event was missed")
-                                with self.lock:self.calls[number].active_uniqueid = None
-                                return
-                            status_action_id = None
-                            status_deadline = None
-                            next_status_at = time.monotonic() + self.status_interval_seconds
                 if self.stop_event.is_set() and channel_name and not hangup_sent:
                     client.send({"Action": "Hangup", "Channel": channel_name})
                     hangup_sent = True
                     deadline = time.monotonic() + 10
                 now = time.monotonic()
-                if (answered and not self.stop_event.is_set() and status_action_id is None
-                        and next_status_at is not None and now >= next_status_at):
-                    status_action_id = uuid.uuid4().hex
-                    status_seen = False
-                    status_deadline = now + 5
-                    client.send({"Action": "Status", "ActionID": status_action_id})
-                if status_deadline is not None and now > status_deadline:
-                    raise TimeoutError("AMI channel status timed out")
+                if (answered and not self.stop_event.is_set() and next_status_at is not None
+                        and now >= next_status_at):
+                    if not channel_name:
+                        raise ConnectionError("AMI channel name was not received")
+                    if not self._channel_exists(client, channel_name, unique_id):
+                        self._set(number, "Disconnected", "Channel ended; Hangup event was missed")
+                        with self.lock:
+                            self.calls[number].active_uniqueid = None
+                            self.calls[number].active_channel_name = None
+                        return
+                    next_status_at = time.monotonic() + self.status_interval_seconds
                 if (not answered or hangup_sent) and time.monotonic() > deadline:
                     raise TimeoutError("No call completion or hangup confirmation")
         finally:
             client.close()
+
+    def _channel_exists(self, client: AMIClient, channel_name: str, unique_id: str) -> bool:
+        """Check the exact channel with a single AMI response, never assume on error."""
+        action_id = uuid.uuid4().hex
+        client.send({"Action": "Getvar", "ActionID": action_id,
+                     "Channel": channel_name, "Variable": "UNIQUEID"})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            message = client.read()
+            if not message:
+                continue
+            if message.get("Event") == "Hangup" and message.get("Uniqueid") == unique_id:
+                return False
+            if message.get("ActionID") != action_id or not message.get("Response"):
+                continue
+            if message["Response"] == "Success":
+                if message.get("Value") == unique_id:
+                    return True
+                raise ConnectionError("AMI channel identity did not match")
+            if message["Response"] == "Error" and message.get("Message") == "No such channel":
+                return False
+            raise ConnectionError(message.get("Message", "AMI channel check failed"))
+        raise TimeoutError("AMI channel check timed out")
 
     def _recover_hangup(self, number: str, unique_id: str) -> None:
         """Find the exact test channel after an AMI disconnect, then hang it up."""
         client = AMIClient(self.settings.ami_host, self.settings.ami_port)
         try:
             client.login(self.settings.ami_username, self.settings.ami_secret)
-            client.send({"Action": "Status", "ActionID": unique_id})
-            deadline = time.monotonic() + 10
-            channel = None
-            while time.monotonic() < deadline:
-                message = client.read()
-                if not message:
-                    continue
-                if message.get("Event") == "Status" and message.get("Uniqueid") == unique_id:
-                    channel = message.get("Channel")
-                if message.get("Response") == "Error":
-                    raise RuntimeError(message.get("Message", "AMI status failed"))
-                if message.get("Event") == "StatusComplete":
-                    break
+            with self.lock:
+                channel = self.calls[number].active_channel_name
+            if channel:
+                if not self._channel_exists(client, channel, unique_id):
+                    with self.lock:
+                        self.calls[number].active_uniqueid = None
+                        self.calls[number].active_channel_name = None
+                    return
             else:
-                raise TimeoutError("Could not verify the test channel")
+                client.send({"Action": "Status", "ActionID": unique_id})
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    message = client.read()
+                    if not message:
+                        continue
+                    if message.get("Event") == "Status" and message.get("Uniqueid") == unique_id:
+                        channel = message.get("Channel")
+                    if message.get("Response") == "Error":
+                        raise RuntimeError(message.get("Message", "AMI status failed"))
+                    if message.get("Event") == "StatusComplete":
+                        break
+                else:
+                    raise TimeoutError("Could not verify the test channel")
             if channel:
                 client.send({"Action": "Hangup", "Channel": channel})
                 deadline = time.monotonic() + 10
@@ -343,7 +371,10 @@ class CallDialer:
                     if message and message.get("Event") == "Hangup" and message.get("Uniqueid") == unique_id:
                         break
                 else:
-                    raise TimeoutError("Could not confirm test call hangup")
-            with self.lock:self.calls[number].active_uniqueid = None
+                    if self._channel_exists(client, channel, unique_id):
+                        raise TimeoutError("Could not confirm test call hangup")
+            with self.lock:
+                self.calls[number].active_uniqueid = None
+                self.calls[number].active_channel_name = None
         finally:
             client.close()
