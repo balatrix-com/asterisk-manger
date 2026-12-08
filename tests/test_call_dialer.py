@@ -16,7 +16,10 @@ def test_target_validation():
            'server_ip':'91.99.251.58','server_port':5060}
     assert Target.parse(valid).numbers==('8000123951','8000303030')
     assert Target.parse({**valid,'media_mode':'music'}).media_mode=='music'
+    twenty='\n'.join(str(8000000000+n) for n in range(20))
+    assert len(Target.parse({**valid,'numbers':twenty}).numbers)==20
     for bad in ({**valid,'numbers':'1'},
+                {**valid,'numbers':twenty+'\n8000000020'},
                 {**valid,'numbers':'8000123951\n8000123951'},
                 {**valid,'caller_id':'1234'},
                 {**valid,'server_ip':'invalid'},

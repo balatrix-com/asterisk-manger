@@ -11,11 +11,11 @@ FastAPI application for managing `/etc/asterisk/pjsip.conf` and `/etc/asterisk/e
 - Argon2 login, expiring secure sessions, CSRF protection, audit log
 - Fixed allowlisted Asterisk CLI commands; no arbitrary paths, commands, or shell interpolation
 - Five-second external-file monitoring that preserves unsaved browser edits
-- Call dialer tab for 1–10 numbers, each with one active call, independent redial after hangup, a 10 digit caller ID, and an Echo or continuous audio mode
+- Call dialer tab for 1–20 numbers, each with one active call, independent redial after hangup, a 10 digit caller ID, and an Echo or continuous audio mode
 
 ## Asterisk call dialer setup
 
-The Call dialer tab uses Asterisk AMI over localhost. It does not use SIPp. Enter 1–10 distinct destination numbers (one per line or comma separated), a 10 digit caller ID, and one SIP server IP and port. Each number runs in its own call loop and is redialed only after its previous call ends. Stop hangs up all test calls. Entered numbers, caller ID, and SIP target are held only in application memory and are omitted from the audit log. Use one Uvicorn worker; multiple workers would have separate call state.
+The Call dialer tab uses Asterisk AMI over localhost. It does not use SIPp. Enter 1–20 distinct destination numbers (one per line or comma separated), a 10 digit caller ID, and one SIP server IP and port. Each number runs in its own call loop and is redialed only after its previous call ends. Stop hangs up all test calls. Entered numbers, caller ID, and SIP target are held only in application memory and are omitted from the audit log. Use one Uvicorn worker; multiple workers would have separate call state.
 
 Enable AMI on `127.0.0.1:5038` in `/etc/asterisk/manager.conf`, keeping any existing AMI settings. Add a dedicated account with a long random secret:
 

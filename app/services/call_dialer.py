@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 NUMBER = re.compile(r"^\+?[0-9]{3,20}$")
 ENDPOINT = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+MAX_DESTINATIONS = 20
 
 
 @dataclass(frozen=True)
@@ -41,8 +42,8 @@ class Target:
             server_port = int(data.get("server_port"))
         except (TypeError, ValueError) as exc:
             raise ValueError("Enter a valid server IP and port") from exc
-        if not 1 <= len(numbers) <= 10:
-            raise ValueError("Enter 1–10 destination numbers")
+        if not 1 <= len(numbers) <= MAX_DESTINATIONS:
+            raise ValueError(f"Enter 1–{MAX_DESTINATIONS} destination numbers")
         if any(not NUMBER.fullmatch(number) for number in numbers):
             raise ValueError("Each destination must contain 3–20 digits, optionally starting with +")
         if len(set(numbers)) != len(numbers):

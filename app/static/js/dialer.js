@@ -3,6 +3,7 @@ if(dialerForm){
   const q=id=>document.getElementById(id);
   let hadTarget=false;
   let busy=false;
+  let polling=false;
   function drawDialer(data){
     q('dialerState').textContent=data.state;
     q('dialerDetail').textContent=data.detail;
@@ -39,8 +40,13 @@ if(dialerForm){
     hadTarget=data.has_target;
   }
   async function pollDialer(){
-    if(busy)return;
-    try{drawDialer(await api('/api/dialer/status'))}catch(error){q('dialerDetail').textContent=error.message}
+    if(busy||polling||document.hidden||q('dialer').hidden)return;
+    polling=true;
+    try{
+      const data=await api('/api/dialer/status');
+      if(!busy)drawDialer(data);
+    }catch(error){q('dialerDetail').textContent=error.message}
+    finally{polling=false}
   }
   dialerForm.addEventListener('submit',async event=>{
     event.preventDefault();if(busy)return;busy=true;q('dialerStart').disabled=true;
@@ -60,5 +66,9 @@ if(dialerForm){
     catch(error){alert(error.message,true)}
     finally{busy=false;pollDialer()}
   });
-  pollDialer();setInterval(pollDialer,1000);
+  document.addEventListener('click',event=>{
+    if(event.target.closest('[data-tab="dialer"]'))setTimeout(pollDialer,0);
+  });
+  document.addEventListener('visibilitychange',pollDialer);
+  pollDialer();setInterval(pollDialer,5000);
 }
